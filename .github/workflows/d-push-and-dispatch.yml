@@ -1,0 +1,71 @@
+name: d-push-and-dispatch
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  push_and_dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Print the claims, never the token
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.error, urllib.request
+
+          SHOW = ["iss", "aud", "sub", "event_name", "ref", "base_ref", "head_ref", "sha",
+                  "repository", "repository_id", "repository_owner", "repository_owner_id",
+                  "repository_visibility", "workflow_ref", "job_workflow_ref", "run_id", "run_attempt"]
+
+          def say(kind, name, value):
+              print(f"{kind} {name} = {json.dumps(value)}", flush=True)
+
+          # What GitHub tells the job outside of the token, to compare with the claims.
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          pull = event.get("pull_request") or {}
+          run = event.get("workflow_run") or {}
+          say("context", "event_name", os.environ["GITHUB_EVENT_NAME"])
+          say("context", "action", event.get("action"))
+          say("context", "github_sha", os.environ["GITHUB_SHA"])
+          say("context", "github_ref", os.environ["GITHUB_REF"])
+          if pull:
+              say("context", "pull_number", pull["number"])
+              say("context", "pull_head_sha", pull["head"]["sha"])
+              say("context", "pull_head_repository", pull["head"]["repo"]["full_name"])
+          if run:
+              say("context", "run_event", run["event"])
+              say("context", "run_head_sha", run["head_sha"])
+              say("context", "run_head_branch", run["head_branch"])
+              say("context", "run_head_repository", run["head_repository"]["full_name"])
+              say("context", "run_pull_numbers", [p["number"] for p in run["pull_requests"]])
+
+          url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+          bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+          say("oidc", "request_url_set", bool(url))
+          say("oidc", "request_token_set", bool(bearer))
+          if not (url and bearer):
+              print("oidc token = NO (this job cannot ask for one)")
+              raise SystemExit(0)
+          request = urllib.request.Request(url + "&audience=https%3A%2F%2Fexample.test",
+                                           headers={"Authorization": "Bearer " + bearer})
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  body = json.load(response)["value"].split(".")[1]
+          except urllib.error.HTTPError as error:
+              print(f"oidc token = NO (GitHub answered {error.code})")
+              raise SystemExit(0)
+          claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+          print("oidc token = YES")
+          for name in SHOW:
+              if name in claims:
+                  say("claim", name, claims[name])
+              else:
+                  print(f"claim {name} = ABSENT")
+          say("claim", "exp_minus_iat", claims["exp"] - claims["iat"])
+          say("claim", "other_names", sorted(set(claims) - set(SHOW) - {"exp"}))
+          PY
